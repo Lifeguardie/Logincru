@@ -30,6 +30,8 @@
   #meter { width: 90px; height: 10px; background: var(--line); border-radius: 5px; overflow: hidden; flex: none; direction: ltr; position: relative; }
   #meter i { display: block; height: 100%; width: 0; background: var(--ok); }
   #meter b { position: absolute; top: 0; bottom: 0; width: 2px; background: #fff; left: 0; }  /* speech threshold */
+  #dbg { flex: none; padding: 3px 14px; font-size: 11px; color: var(--dim); direction: ltr; text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #dbg:empty { display: none; }
   .msg.none .out { color: var(--dim); font-size: 16px; font-weight: 400; }
   button { font: inherit; color: inherit; cursor: pointer; border: 1px solid var(--line); background: transparent; border-radius: 10px; padding: 8px 12px; }
   button.primary { background: var(--he); color: #06202f; border-color: transparent; font-weight: 700; }
@@ -76,6 +78,7 @@
   <button id="btnSettings" aria-label="הגדרות">⚙</button>
 </header>
 
+<div id="dbg"></div>
 <main id="feed">
   <div class="empty" id="empty">פשוט מדברים — בעברית או בתאית<br>พูดได้เลย — ภาษาไทยหรือภาษาฮีบรู</div>
 </main>
@@ -133,7 +136,9 @@ const cfg = {
   think: +store.get('think', 0),   // which "don't think, just answer" option this model accepts
   mode: store.get('mode', 'live'),
   liveModel: store.get('liveModel', ''),   // '' = pick automatically
+  liveVad: store.get('liveVad', 'manual'),  // who marks the end of an utterance: us ('manual') or the service ('auto')
 };
+function dbg(t) { $('dbg').textContent = new Date().toTimeString().slice(0, 8) + '  ' + t; }
 
 const STATUS = {
   off: ['כבוי', 'ปิดอยู่'],
@@ -265,7 +270,7 @@ function onChunk(raw) {
 }
 function resetUtt() {
   if (inSpeech) setState(ttsBusy ? 'speaking' : 'listening');
-  if (liveTurn) { liveSend({ realtimeInput: { activityEnd: {} } }); liveTurn.el.remove(); live.turns.pop(); liveTurn = null; }  // cut off by our own voice
+  if (liveTurn) { liveEndSignal(liveTurn.rate); liveTurn.el.remove(); live.turns.pop(); liveTurn = null; }  // cut off by our own voice
   inSpeech = false; utt = []; voicedMs = silenceMs = uttMs = 0; preroll = []; prerollMs = 0;
 }
 
@@ -430,15 +435,18 @@ async function liveOpen() {
       systemInstruction: { parts: [{ text: LIVE_PROMPT }] },
       inputAudioTranscription: {}, outputAudioTranscription: {},
       // we decide where an utterance starts and ends, so silence is never sent (or paid for)
-      realtimeInputConfig: { automaticActivityDetection: { disabled: true }, activityHandling: 'NO_INTERRUPTION' },
+      realtimeInputConfig: cfg.liveVad === 'manual'
+        ? { automaticActivityDetection: { disabled: true }, activityHandling: 'NO_INTERRUPTION' }
+        : { automaticActivityDetection: { silenceDurationMs: 300 }, activityHandling: 'NO_INTERRUPTION' },
     } }));
+    dbg('live: connecting ' + model + ' (' + cfg.liveVad + ')');
   } catch (err) {
     if (live.ws === ws) { live.ws = null; try { ws.close(); } catch {} liveBroken(err.message); }
   }
 }
 function liveMsg(m) {
   if (m.setupComplete) {
-    live.ready = true;
+    live.ready = true; dbg('live: connected ' + live.model + ' (' + cfg.liveVad + ')');
     for (const x of live.out.splice(0)) live.ws.send(JSON.stringify(x));
     return;
   }
@@ -452,11 +460,12 @@ function liveMsg(m) {
   const first = () => { t.inDone = true; if (!t.secs && t.t0) t.secs = (performance.now() - t.t0) / 1000; };
   if (sc.outputTranscription?.text) { first(); t.outTxt += sc.outputTranscription.text; renderTurn(t); }
   for (const part of sc.modelTurn?.parts || []) {
-    if (part.inlineData?.data) { first(); if (cfg.speak) playPcm(part.inlineData.data, +(/rate=(\d+)/.exec(part.inlineData.mimeType || '') || [0, 24000])[1]); }
+    if (part.inlineData?.data) { first(); t.gotAudio = true; if (cfg.speak) playPcm(part.inlineData.data, +(/rate=(\d+)/.exec(part.inlineData.mimeType || '') || [0, 24000])[1]); }
   }
   if (sc.turnComplete) {
     live.turns.shift(); translating = Math.max(0, translating - 1); setState(document.body.dataset.state);
-    if (!t.outTxt.trim()) {
+    if (!t.outTxt.trim() && t.gotAudio) { t.outTxt = '🔊'; renderTurn(t, true); }
+    else if (!t.outTxt.trim()) {
       resetBubble(t.el).className = 'msg none';
       t.el.firstChild.textContent = 'נשמע קול, אבל לא זוהה דיבור ברור · ได้ยินเสียง แต่ฟังไม่ชัด';
       setTimeout(() => t.el.remove(), 4000);
@@ -483,19 +492,38 @@ function liveBegin(chunks, rate) {
   liveTurn = { el: addMsg(), inTxt: '', outTxt: '', t0: 0, secs: 0, inDone: false, chunks: null, rate };
   live.turns.push(liveTurn);
   liveOpen();
-  liveSend({ realtimeInput: { activityStart: {} } });
+  if (cfg.liveVad === 'manual') liveSend({ realtimeInput: { activityStart: {} } });
   for (const c of chunks) liveAudio(c, rate);
 }
 function liveAudio(data, rate) {
   liveSend({ realtimeInput: { audio: { data: pcmBase64(data), mimeType: 'audio/pcm;rate=' + Math.round(rate) } } });
 }
+function liveEndSignal(rate) {
+  if (cfg.liveVad === 'manual') return liveSend({ realtimeInput: { activityEnd: {} } });
+  // the service decides: give it a stretch of clear silence, then tell it the audio has stopped
+  for (let i = 0; i < 4; i++) liveAudio(new Float32Array(Math.round(rate * 0.2)), rate);
+  liveSend({ realtimeInput: { audioStreamEnd: true } });
+}
 function liveEnd(turn, chunks, rate) {
   turn.chunks = chunks; turn.rate = rate; turn.t0 = performance.now();
   translating++; setState(document.body.dataset.state);
   if (live.broken) return liveFallback();
-  liveSend({ realtimeInput: { activityEnd: {} } });
-  // no answer at all within 12s: treat the live connection as dead
-  setTimeout(() => { if (live.turns.includes(turn) && !turn.inDone) { try { live.ws && live.ws.close(); } catch {} } }, 12000);
+  liveEndSignal(rate);
+  // nothing back within 5s: this way of talking to the service isn't working
+  setTimeout(() => { if (live.turns.includes(turn) && !turn.inDone) liveStuck('no reply in 5s'); }, 5000);
+}
+// a live attempt failed after connecting: first try the other end-of-speech method, then give up on live
+function liveStuck(why) {
+  const w = live.ws; live.ws = null; live.ready = false; live.out = [];
+  try { w && w.close(); } catch {}
+  if (cfg.liveVad === 'manual') {
+    cfg.liveVad = 'auto'; store.set('liveVad', 'auto');
+    dbg('live: ' + why + ' -> retrying with auto end-of-speech');
+    const waiting = live.turns.filter(t => t.chunks);
+    if (waiting.length || liveTurn) liveOpen();
+    for (const t of waiting) { for (const c of t.chunks) liveAudio(c, t.rate); liveEndSignal(t.rate); t.t0 = performance.now();
+      setTimeout(() => { if (live.turns.includes(t) && !t.inDone) liveStuck('no reply in 5s'); }, 5000); }
+  } else liveBroken(why + (live.model ? ' [' + live.model + ']' : ''));
 }
 function liveIdle() {
   clearTimeout(live.idle);
@@ -504,8 +532,11 @@ function liveIdle() {
 function liveClosed(e) {
   const wasReady = live.ready;
   live.ws = null; live.ready = false; live.out = [];
-  if (!wasReady) liveBroken((e.reason || 'קוד ' + e.code) + (live.model ? ' [' + live.model + ']' : ''));   // never got going
-  else if (live.turns.length) liveFallback();                                                               // died mid-utterance
+  const why = 'closed ' + e.code + (e.reason ? ': ' + e.reason : '');
+  dbg('live: ' + why);
+  if (!wasReady && cfg.liveVad === 'manual' && (live.turns.length || liveTurn)) { live.ws = e.target; liveStuck(why); }  // setup refused: try the other method
+  else if (!wasReady) liveBroken(why + (live.model ? ' [' + live.model + ']' : ''));                                     // never got going
+  else if (live.turns.length) { live.ws = e.target; liveStuck(why); }                                                    // died mid-utterance
 }
 function liveBroken(why) {
   if (!live.broken) {
@@ -513,7 +544,7 @@ function liveBroken(why) {
     el.firstChild.textContent = 'המצב החי לא התחבר, ממשיך במצב רגיל. הסיבה: ' + why;
     setTimeout(() => el.remove(), 60000);
   }
-  live.broken = true;
+  live.broken = true; dbg('live: OFF, using regular mode. ' + why);
   liveFallback();
 }
 // hand any unanswered utterances to the regular (send-when-finished) path
@@ -681,7 +712,7 @@ $('save').onclick = () => {
   cfg.key = k; cfg.model = m; cfg.sens = +$('sens').value; cfg.speak = $('speak').checked;
   store.set('key', k); store.set('model2', m);
   cfg.mode = $('mode').value; cfg.liveModel = $('liveModel').value; store.set('mode', cfg.mode); store.set('liveModel', cfg.liveModel);
-  live.broken = false;   // give live mode another chance with the new settings
+  live.broken = false; cfg.liveVad = 'manual'; store.set('liveVad', 'manual');   // give live mode a fresh chance with the new settings
   store.set('sens', cfg.sens); store.set('speak', cfg.speak ? '1' : '0');
   $('settings').hidden = true;
   tryStart(true);
