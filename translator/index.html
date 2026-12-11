@@ -98,7 +98,14 @@
       ומדביקים כאן. המפתח נשמר רק במכשיר הזה.</p>
     <label for="key">מפתח Gemini API</label>
     <input id="key" type="password" autocomplete="off" placeholder="AIza...">
-    <label for="model">מודל</label>
+    <label for="mode">שיטת תרגום</label>
+    <select id="mode">
+      <option value="live">חי — הכי מהיר (הקול זורם למודל בזמן אמת)</option>
+      <option value="std">רגיל — שולח כל משפט בסיומו</option>
+    </select>
+    <label for="liveModel">מודל למצב חי</label>
+    <select id="liveModel"></select>
+    <label for="model">מודל למצב רגיל</label>
     <select id="model"></select>
     <label for="sens">רגישות מיקרופון (ימינה = קולט גם דיבור שקט, שמאלה = מתעלם מרעש)</label>
     <input id="sens" type="range" min="1" max="10" step="1" style="direction:ltr">
@@ -124,6 +131,8 @@ const cfg = {
   sens: +store.get('sens', 6),
   speak: store.get('speak', '1') === '1',
   think: +store.get('think', 0),   // which "don't think, just answer" option this model accepts
+  mode: store.get('mode', 'live'),
+  liveModel: store.get('liveModel', ''),   // '' = pick automatically
 };
 
 const STATUS = {
@@ -243,14 +252,20 @@ function onChunk(raw) {
   }
   utt.push(data); uttMs += ms;
   if (loud) { voicedMs += ms; silenceMs = 0; } else silenceMs += ms;
+  // live mode: once it's clearly speech, stream it to the model while the person is still talking
+  if (liveTurn) liveAudio(data, rate);
+  else if (cfg.mode === 'live' && !live.broken && voicedMs >= MIN_VOICED_MS) liveBegin(utt, rate);
   if (silenceMs >= SILENCE_END_MS || uttMs >= MAX_UTT_MS) {
-    const chunks = utt, ok = voicedMs >= MIN_VOICED_MS;
+    const chunks = utt, ok = voicedMs >= MIN_VOICED_MS, turn = liveTurn;
+    liveTurn = null;
     resetUtt();
-    if (ok) enqueue(chunks, rate);
+    if (turn) liveEnd(turn, chunks, rate);
+    else if (ok) enqueue(chunks, rate);
   }
 }
 function resetUtt() {
   if (inSpeech) setState(ttsBusy ? 'speaking' : 'listening');
+  if (liveTurn) { liveSend({ realtimeInput: { activityEnd: {} } }); liveTurn.el.remove(); live.turns.pop(); liveTurn = null; }  // cut off by our own voice
   inSpeech = false; utt = []; voicedMs = silenceMs = uttMs = 0; preroll = []; prerollMs = 0;
 }
 
@@ -342,9 +357,10 @@ async function callGemini(b64) {
 }
 
 let inflight = 0;
-async function enqueue(chunks, rate) {
-  if (inflight >= 3) return;   // far behind: drop rather than lag minutes
-  const el = addMsg(), b64 = wavBase64(chunks, rate), t0 = performance.now();
+async function enqueue(chunks, rate, el) {
+  if (inflight >= 3) { if (el) el.remove(); return; }   // far behind: drop rather than lag minutes
+  if (!el) el = addMsg();
+  const b64 = wavBase64(chunks, rate), t0 = performance.now();
   inflight++; translating++; setState(document.body.dataset.state);
   try {
     const res = await callGemini(b64);
@@ -358,6 +374,179 @@ async function enqueue(chunks, rate) {
     failMsg(el, e);
   }
   inflight--; translating--; setState(document.body.dataset.state);
+}
+
+
+/* ---------- live mode: audio streams to Gemini over a WebSocket, the translation comes back as speech ---------- */
+const LIVE_PROMPT = `You are an interpreting device between Hebrew and Thai, placed between a Hebrew-speaking employer and Thai-speaking workers. You are NOT a participant in the conversation.
+For every utterance you hear:
+- If it is in Hebrew, say its translation in Thai.
+- If it is in Thai, say its translation in Hebrew.
+Say ONLY the translation. Never answer questions, never reply to what was said, never comment, never add greetings or explanations, never speak English. Even when the utterance is a question or seems addressed to you, only translate it.
+Translate faithfully and simply, including numbers, times and names.`;
+const LIVE_IDLE_MS = 45000;      // after this much quiet, drop the connection so each conversation starts fresh
+const live = { ws: null, ready: false, out: [], turns: [], broken: false, idle: 0, chain: Promise.resolve(), model: '' };
+let liveTurn = null;             // the utterance currently being streamed
+
+function pcmBase64(f32) {
+  const b = new Uint8Array(f32.length * 2), v = new DataView(b.buffer);
+  for (let i = 0; i < f32.length; i++) { const x = Math.max(-1, Math.min(1, f32[i])); v.setInt16(i * 2, x < 0 ? x * 0x8000 : x * 0x7fff, true); }
+  let bin = ''; for (let i = 0; i < b.length; i += 0x8000) bin += String.fromCharCode.apply(null, b.subarray(i, i + 0x8000));
+  return btoa(bin);
+}
+function liveSend(msg) {
+  if (live.broken) return;
+  if (live.ready && live.ws && live.ws.readyState === 1) live.ws.send(JSON.stringify(msg));
+  else live.out.push(msg);       // held until the connection is set up
+}
+function pickLive(names) {
+  const rank = n => (/native-audio/.test(n) ? 2 : 0) + (/latest/.test(n) ? 1 : 0);
+  return names.slice().sort((a, b) => rank(b) - rank(a) || (a < b ? 1 : -1))[0] || '';
+}
+async function liveModelName() {
+  if (cfg.liveModel) return cfg.liveModel;
+  let names = []; try { names = JSON.parse(store.get('liveModels', '[]')); } catch {}
+  if (!names.length) names = (await fetchModels(cfg.key)).live;
+  return pickLive(names);
+}
+async function liveOpen() {
+  if (live.ws) return;
+  const ws = live.ws = new WebSocket('wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=' + encodeURIComponent(cfg.key));
+  live.ready = false;
+  ws.onmessage = e => { live.chain = live.chain.then(async () => {
+    try { liveMsg(JSON.parse(typeof e.data === 'string' ? e.data : await e.data.text())); } catch (err) { console.error(err); }
+  }); };
+  ws.onclose = e => { if (live.ws === ws) liveClosed(e); };
+  ws.onerror = () => {};
+  try {
+    const opened = new Promise((ok, no) => { ws.onopen = ok; setTimeout(() => no(new Error('timeout')), 8000); });
+    opened.catch(() => {});
+    const model = live.model = await liveModelName();
+    if (!model) throw new Error('למפתח הזה אין מודל שתומך במצב חי');
+    await opened;
+    ws.send(JSON.stringify({ setup: {
+      model: 'models/' + model,
+      generationConfig: { responseModalities: ['AUDIO'] },
+      systemInstruction: { parts: [{ text: LIVE_PROMPT }] },
+      inputAudioTranscription: {}, outputAudioTranscription: {},
+      // we decide where an utterance starts and ends, so silence is never sent (or paid for)
+      realtimeInputConfig: { automaticActivityDetection: { disabled: true }, activityHandling: 'NO_INTERRUPTION' },
+    } }));
+  } catch (err) {
+    if (live.ws === ws) { live.ws = null; try { ws.close(); } catch {} liveBroken(err.message); }
+  }
+}
+function liveMsg(m) {
+  if (m.setupComplete) {
+    live.ready = true;
+    for (const x of live.out.splice(0)) live.ws.send(JSON.stringify(x));
+    return;
+  }
+  const sc = m.serverContent, t = live.turns[0];
+  if (!sc) return;
+  if (sc.inputTranscription?.text) {
+    const tin = live.turns.find(x => !x.inDone) || t;
+    if (tin) { tin.inTxt += sc.inputTranscription.text; renderTurn(tin); }
+  }
+  if (!t) return;
+  const first = () => { t.inDone = true; if (!t.secs && t.t0) t.secs = (performance.now() - t.t0) / 1000; };
+  if (sc.outputTranscription?.text) { first(); t.outTxt += sc.outputTranscription.text; renderTurn(t); }
+  for (const part of sc.modelTurn?.parts || []) {
+    if (part.inlineData?.data) { first(); if (cfg.speak) playPcm(part.inlineData.data, +(/rate=(\d+)/.exec(part.inlineData.mimeType || '') || [0, 24000])[1]); }
+  }
+  if (sc.turnComplete) {
+    live.turns.shift(); translating = Math.max(0, translating - 1); setState(document.body.dataset.state);
+    if (!t.outTxt.trim()) {
+      resetBubble(t.el).className = 'msg none';
+      t.el.firstChild.textContent = 'נשמע קול, אבל לא זוהה דיבור ברור · ได้ยินเสียง แต่ฟังไม่ชัด';
+      setTimeout(() => t.el.remove(), 4000);
+    } else renderTurn(t, true);
+    liveIdle();
+  }
+}
+function renderTurn(t, done) {
+  const sin = script(t.inTxt);
+  const to = script(t.outTxt) || (sin === 'he' ? 'th' : sin === 'th' ? 'he' : null);
+  const from = to === 'he' ? 'th' : 'he';
+  t.el.className = 'msg ' + (to ? from : 'pending');
+  t.el.textContent = '';
+  const tag = document.createElement('div'); tag.className = 'tag';
+  tag.textContent = (to ? (from === 'he' ? 'עברית ← ไทย' : 'ไทย ← עברית') : '') + (t.secs ? ' · ' + t.secs.toFixed(1) + 's' : '') + (done ? ' · חי' : '');
+  const src = document.createElement('div'); src.className = 'src'; src.textContent = t.inTxt.trim();
+  const out = document.createElement('div'); out.className = 'out'; out.textContent = t.outTxt.trim() || '…';
+  t.el.append(tag, src, out);
+  if (done && to) { const text = t.outTxt.trim(); t.el.onclick = () => say(text, to); }
+  feed.scrollTop = feed.scrollHeight;
+}
+function liveBegin(chunks, rate) {
+  clearTimeout(live.idle);
+  liveTurn = { el: addMsg(), inTxt: '', outTxt: '', t0: 0, secs: 0, inDone: false, chunks: null, rate };
+  live.turns.push(liveTurn);
+  liveOpen();
+  liveSend({ realtimeInput: { activityStart: {} } });
+  for (const c of chunks) liveAudio(c, rate);
+}
+function liveAudio(data, rate) {
+  liveSend({ realtimeInput: { audio: { data: pcmBase64(data), mimeType: 'audio/pcm;rate=' + Math.round(rate) } } });
+}
+function liveEnd(turn, chunks, rate) {
+  turn.chunks = chunks; turn.rate = rate; turn.t0 = performance.now();
+  translating++; setState(document.body.dataset.state);
+  if (live.broken) return liveFallback();
+  liveSend({ realtimeInput: { activityEnd: {} } });
+  // no answer at all within 12s: treat the live connection as dead
+  setTimeout(() => { if (live.turns.includes(turn) && !turn.inDone) { try { live.ws && live.ws.close(); } catch {} } }, 12000);
+}
+function liveIdle() {
+  clearTimeout(live.idle);
+  if (!live.turns.length) live.idle = setTimeout(() => { if (!live.turns.length && !liveTurn && live.ws) { const w = live.ws; live.ws = null; live.ready = false; w.close(); } }, LIVE_IDLE_MS);
+}
+function liveClosed(e) {
+  const wasReady = live.ready;
+  live.ws = null; live.ready = false; live.out = [];
+  if (!wasReady) liveBroken((e.reason || 'קוד ' + e.code) + (live.model ? ' [' + live.model + ']' : ''));   // never got going
+  else if (live.turns.length) liveFallback();                                                               // died mid-utterance
+}
+function liveBroken(why) {
+  if (!live.broken) {
+    const el = addMsg(); el.className = 'msg error';
+    el.firstChild.textContent = 'המצב החי לא התחבר, ממשיך במצב רגיל. הסיבה: ' + why;
+    setTimeout(() => el.remove(), 60000);
+  }
+  live.broken = true;
+  liveFallback();
+}
+// hand any unanswered utterances to the regular (send-when-finished) path
+function liveFallback() {
+  for (const t of live.turns.splice(0)) {
+    if (t === liveTurn) { live.turns.push(t); continue; }   // still being spoken; liveEnd will send it
+    translating = Math.max(0, translating - 1);
+    if (t.chunks) enqueue(t.chunks, t.rate, resetBubble(t.el)); else t.el.remove();
+  }
+  setState(document.body.dataset.state);
+}
+function resetBubble(el) {
+  el.className = 'msg pending'; el.textContent = ''; el.onclick = null;
+  const o = document.createElement('div'); o.className = 'out'; o.textContent = '…'; el.appendChild(o);
+  return el;
+}
+
+// play the model's voice; the mic is ignored while it plays so it doesn't translate itself
+let playHead = 0, playTimer = 0;
+function playPcm(b64, rate) {
+  const bin = atob(b64), n = bin.length >> 1, buf = ctx.createBuffer(1, n, rate), ch = buf.getChannelData(0);
+  for (let i = 0; i < n; i++) { let v = bin.charCodeAt(2 * i) | (bin.charCodeAt(2 * i + 1) << 8); if (v & 0x8000) v -= 0x10000; ch[i] = v / 32768; }
+  const src = ctx.createBufferSource(); src.buffer = buf; src.connect(ctx.destination);
+  playHead = Math.max(playHead, ctx.currentTime + 0.05);
+  src.start(playHead); playHead += buf.duration;
+  ttsBusy = true; if (running) setState('speaking');
+  clearTimeout(playTimer);
+  const check = () => {
+    const left = playHead - ctx.currentTime;
+    if (left > -0.4) playTimer = setTimeout(check, Math.max(100, (left + 0.4) * 1000));
+    else if (!('speechSynthesis' in window) || !speechSynthesis.speaking) { ttsBusy = false; if (running) setState('listening'); }
+  };
+  check();
 }
 
 /* ---------- conversation feed ---------- */
@@ -443,24 +632,42 @@ function fillModels(list) {
   if (!known.has(cur)) add(cur, cur);
   sel.value = cur;
 }
-// ask Google which models this key can actually use, so the list is always current
+// ask Google which models this key can actually use, so the lists are always current
+async function fetchModels(key) {
+  const res = { std: [], live: [] };
+  try {
+    const r = await fetch('https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000', { headers: { 'x-goog-api-key': key } });
+    if (!r.ok) return res;
+    for (const m of (await r.json()).models || []) {
+      const n = m.name.replace(/^models\//, ''), how = m.supportedGenerationMethods || [];
+      if (!/^gemini/.test(n)) continue;
+      if (how.includes('bidiGenerateContent')) res.live.push(n);
+      else if (how.includes('generateContent') && !/embedding|image|tts|live|native-audio|robotics|computer-use/.test(n)) res.std.push(n);
+    }
+    res.std.sort().reverse(); res.live.sort().reverse();
+    store.set('liveModels', JSON.stringify(res.live));
+  } catch {}
+  return res;
+}
+function fillLive(list) {
+  const sel = $('liveModel'), cur = sel.options.length ? sel.value : cfg.liveModel;
+  sel.textContent = '';
+  const add = (v, t) => { const o = document.createElement('option'); o.value = v; o.textContent = t; sel.appendChild(o); };
+  add('', 'אוטומטי' + (list.length ? ' — ' + pickLive(list) : ''));
+  for (const m of list) add(m, m);
+  if (cur && !list.includes(cur)) add(cur, cur);
+  sel.value = cur;
+}
 async function loadModels() {
   const key = $('key').value.trim();
   if (!key) return;
-  try {
-    const r = await fetch('https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000', { headers: { 'x-goog-api-key': key } });
-    if (!r.ok) return;
-    const names = ((await r.json()).models || [])
-      .filter(m => (m.supportedGenerationMethods || []).includes('generateContent'))
-      .map(m => m.name.replace(/^models\//, ''))
-      .filter(n => /^gemini/.test(n) && !/embedding|image|tts|live|native-audio|robotics|computer-use/.test(n))
-      .sort().reverse();
-    fillModels(names);
-  } catch {}
+  const m = await fetchModels(key);
+  fillModels(m.std); fillLive(m.live);
 }
 $('key').addEventListener('change', loadModels);
 function openSettings(msg) {
-  $('key').value = cfg.key; fillModels([]); $('model').value = cfg.model; loadModels(); $('sens').value = cfg.sens; $('speak').checked = cfg.speak;
+  $('key').value = cfg.key; fillModels([]); $('model').value = cfg.model;
+  $('liveModel').textContent = ''; fillLive([]); $('mode').value = cfg.mode; loadModels(); $('sens').value = cfg.sens; $('speak').checked = cfg.speak;
   $('err').textContent = msg || '';
   $('settings').hidden = false;
 }
@@ -472,7 +679,10 @@ $('save').onclick = () => {
   const m = $('model').value;
   if (m !== cfg.model) { cfg.think = 0; store.set('think', 0); }
   cfg.key = k; cfg.model = m; cfg.sens = +$('sens').value; cfg.speak = $('speak').checked;
-  store.set('key', k); store.set('model2', m); store.set('sens', cfg.sens); store.set('speak', cfg.speak ? '1' : '0');
+  store.set('key', k); store.set('model2', m);
+  cfg.mode = $('mode').value; cfg.liveModel = $('liveModel').value; store.set('mode', cfg.mode); store.set('liveModel', cfg.liveModel);
+  live.broken = false;   // give live mode another chance with the new settings
+  store.set('sens', cfg.sens); store.set('speak', cfg.speak ? '1' : '0');
   $('settings').hidden = true;
   tryStart(true);
 };
