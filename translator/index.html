@@ -1,0 +1,458 @@
+<!DOCTYPE html>
+<html lang="he" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#0f1720">
+<title>מתרגם עברית ⇄ ไทย</title>
+<style>
+  :root {
+    --bg: #0f1720; --panel: #18232f; --line: #263544; --text: #eef3f7; --dim: #8fa1b3;
+    --he: #5cb8ff; --th: #ffc857; --ok: #4ade80; --bad: #ff6b6b;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    background: var(--bg); color: var(--text);
+    font-family: system-ui, -apple-system, "Segoe UI", "Noto Sans Hebrew", "Noto Sans Thai", sans-serif;
+    display: flex; flex-direction: column; overflow: hidden;
+  }
+  header {
+    display: flex; align-items: center; gap: 12px; padding: 10px 14px;
+    background: var(--panel); border-bottom: 1px solid var(--line); flex: none;
+  }
+  #dot { width: 14px; height: 14px; border-radius: 50%; background: var(--dim); flex: none; transition: background .15s, transform .15s; }
+  body[data-state="listening"] #dot { background: var(--ok); }
+  body[data-state="speech"] #dot { background: var(--bad); transform: scale(1.5); }
+  body[data-state="speaking"] #dot { background: var(--th); }
+  #status { flex: 1; min-width: 0; font-size: 15px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #status small { color: var(--dim); margin-inline-start: 8px; }
+  #meter { width: 70px; height: 6px; background: var(--line); border-radius: 3px; overflow: hidden; flex: none; direction: ltr; }
+  #meter i { display: block; height: 100%; width: 0; background: var(--ok); }
+  button { font: inherit; color: inherit; cursor: pointer; border: 1px solid var(--line); background: transparent; border-radius: 10px; padding: 8px 12px; }
+  button.primary { background: var(--he); color: #06202f; border-color: transparent; font-weight: 700; }
+  #feed { flex: 1; overflow-y: auto; padding: 14px; display: flex; flex-direction: column; gap: 12px; }
+  .empty { margin: auto; text-align: center; color: var(--dim); font-size: 18px; line-height: 1.8; }
+  .msg { background: var(--panel); border-radius: 14px; padding: 12px 16px; border-inline-start: 6px solid var(--he); cursor: pointer; }
+  .msg.th { border-inline-start-color: var(--th); }
+  .msg .tag { font-size: 12px; color: var(--dim); margin-bottom: 4px; }
+  .msg .src { font-size: 17px; color: var(--dim); margin-bottom: 6px; unicode-bidi: plaintext; text-align: start; }
+  .msg .out { font-size: clamp(26px, 5.2vw, 46px); line-height: 1.35; font-weight: 600; unicode-bidi: plaintext; text-align: start; }
+  .msg.he .out { color: var(--th); }   /* Hebrew speech -> Thai text */
+  .msg.th .out { color: var(--he); }   /* Thai speech -> Hebrew text */
+  .msg.pending .out { color: var(--dim); font-size: 20px; font-weight: 400; }
+  .msg.error { border-inline-start-color: var(--bad); }
+  .msg.error .out { color: var(--bad); font-size: 17px; font-weight: 400; }
+  .overlay { position: fixed; inset: 0; background: rgba(8,13,19,.94); display: flex; align-items: center; justify-content: center; padding: 20px; z-index: 5; }
+  .overlay[hidden] { display: none; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 18px; padding: 22px; width: min(520px, 100%); max-height: 100%; overflow-y: auto; }
+  .card h1 { margin: 0 0 6px; font-size: 24px; }
+  .card p { color: var(--dim); line-height: 1.6; margin: 6px 0 14px; }
+  label { display: block; margin: 14px 0 6px; font-size: 14px; color: var(--dim); }
+  input[type=text], input[type=password] {
+    width: 100%; padding: 12px; border-radius: 10px; border: 1px solid var(--line);
+    background: var(--bg); color: var(--text); font: inherit; direction: ltr; text-align: left;
+  }
+  input[type=range] { width: 100%; }
+  .row { display: flex; align-items: center; gap: 10px; margin-top: 14px; }
+  .row input[type=checkbox] { width: 22px; height: 22px; }
+  .row label { margin: 0; color: var(--text); font-size: 16px; }
+  .actions { display: flex; gap: 10px; margin-top: 20px; }
+  .actions button { flex: 1; padding: 14px; font-size: 18px; }
+  #startBig { width: 100%; padding: 22px; font-size: 24px; margin-top: 10px; }
+  a { color: var(--he); }
+  #err { color: var(--bad); margin-top: 10px; min-height: 1.2em; font-size: 14px; }
+</style>
+</head>
+<body data-state="off">
+
+<header>
+  <span id="dot"></span>
+  <div id="status">כבוי <small>ปิดอยู่</small></div>
+  <div id="meter"><i></i></div>
+  <button id="btnSettings" aria-label="הגדרות">⚙</button>
+</header>
+
+<main id="feed">
+  <div class="empty" id="empty">פשוט מדברים — בעברית או בתאית<br>พูดได้เลย — ภาษาไทยหรือภาษาฮีบรู</div>
+</main>
+
+<!-- one tap needed by the browser to open the microphone -->
+<div class="overlay" id="startOverlay" hidden>
+  <div class="card" style="text-align:center">
+    <h1>מתרגם עברית ⇄ ไทย</h1>
+    <p>נגיעה אחת כדי לפתוח את המיקרופון. מכאן והלאה זה מאזין לבד.<br>แตะหนึ่งครั้งเพื่อเปิดไมโครโฟน</p>
+    <button class="primary" id="startBig">התחל · เริ่ม</button>
+    <div id="startErr" style="color:var(--bad);margin-top:12px"></div>
+  </div>
+</div>
+
+<div class="overlay" id="settings" hidden>
+  <div class="card">
+    <h1>הגדרות</h1>
+    <p>צריך מפתח API של Google Gemini (יש מסלול חינמי). יוצרים אותו ב־
+      <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">aistudio.google.com/apikey</a>
+      ומדביקים כאן. המפתח נשמר רק במכשיר הזה.</p>
+    <label for="key">מפתח Gemini API</label>
+    <input id="key" type="password" autocomplete="off" placeholder="AIza...">
+    <label for="model">מודל</label>
+    <input id="model" type="text" autocomplete="off">
+    <label for="sens">רגישות מיקרופון (ימינה = קולט גם דיבור שקט, שמאלה = מתעלם מרעש)</label>
+    <input id="sens" type="range" min="1" max="10" step="1" style="direction:ltr">
+    <div class="row"><input id="speak" type="checkbox"><label for="speak">להקריא את התרגום בקול</label></div>
+    <div id="err"></div>
+    <div class="actions">
+      <button class="primary" id="save">שמור והתחל</button>
+      <button id="clear">נקה שיחה</button>
+    </div>
+  </div>
+</div>
+
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const store = {
+  get(k, d) { try { const v = localStorage.getItem('tr_' + k); return v === null ? d : v; } catch { return d; } },
+  set(k, v) { try { localStorage.setItem('tr_' + k, v); } catch {} },
+};
+const cfg = {
+  key: store.get('key', ''),
+  model: store.get('model', 'gemini-flash-latest'),
+  sens: +store.get('sens', 6),
+  speak: store.get('speak', '1') === '1',
+  noThinkCfg: store.get('noThinkCfg', '0') === '1',
+};
+
+const STATUS = {
+  off: ['כבוי', 'ปิดอยู่'],
+  listening: ['מאזין…', 'กำลังฟัง…'],
+  speech: ['שומע דיבור', 'ได้ยินเสียงพูด'],
+  speaking: ['מקריא תרגום', 'กำลังอ่านคำแปล'],
+};
+let translating = 0;
+function setState(s) {
+  document.body.dataset.state = s;
+  const [he, th] = STATUS[s];
+  $('status').textContent = he + (translating ? ' · מתרגם' : '');
+  const sm = document.createElement('small');
+  sm.textContent = th;
+  $('status').appendChild(sm);
+}
+
+/* ---------- audio capture + voice activity detection ---------- */
+const TARGET_RATE = 16000;
+const SILENCE_END_MS = 750;   // pause that ends an utterance
+const MIN_VOICED_MS = 250;    // shorter than this = a click/bang, ignored
+const MAX_UTT_MS = 15000;     // force a cut on very long speech
+const PREROLL_MS = 400;
+
+let ctx = null, running = false, ttsBusy = false;
+let noise = 0.004, inSpeech = false, voicedMs = 0, silenceMs = 0, uttMs = 0;
+let utt = [], preroll = [], prerollMs = 0;
+
+const WORKLET = `
+class Cap extends AudioWorkletProcessor {
+  constructor() { super(); this.buf = new Float32Array(2048); this.n = 0; }
+  process(inputs) {
+    const ch = inputs[0][0];
+    if (ch) for (let i = 0; i < ch.length; i++) {
+      this.buf[this.n++] = ch[i];
+      if (this.n === this.buf.length) { this.port.postMessage(this.buf.slice()); this.n = 0; }
+    }
+    return true;
+  }
+}
+registerProcessor('cap', Cap);`;
+
+async function start() {
+  if (running) return;
+  const stream = await navigator.mediaDevices.getUserMedia({
+    audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+  });
+  ctx = new (window.AudioContext || window.webkitAudioContext)();
+  if (ctx.state === 'suspended') {
+    await Promise.race([ctx.resume(), new Promise(r => setTimeout(r, 800))]);
+    if (ctx.state !== 'running') {       // browser wants a tap first
+      stream.getTracks().forEach(t => t.stop()); ctx.close(); ctx = null;
+      throw Object.assign(new Error('gesture'), { name: 'NeedGesture' });
+    }
+  }
+  const src = ctx.createMediaStreamSource(stream);
+  const sink = ctx.createGain(); sink.gain.value = 0; sink.connect(ctx.destination);
+  if (ctx.audioWorklet) {
+    const url = URL.createObjectURL(new Blob([WORKLET], { type: 'application/javascript' }));
+    await ctx.audioWorklet.addModule(url);
+    const node = new AudioWorkletNode(ctx, 'cap');
+    node.port.onmessage = e => onChunk(e.data);
+    src.connect(node); node.connect(sink);
+  } else {
+    const node = ctx.createScriptProcessor(2048, 1, 1);
+    node.onaudioprocess = e => onChunk(new Float32Array(e.inputBuffer.getChannelData(0)));
+    src.connect(node); node.connect(sink);
+  }
+  running = true;
+  setState('listening');
+  keepAwake();
+}
+
+function decimate(buf, rate) {
+  const f = Math.max(1, Math.floor(rate / TARGET_RATE));
+  if (f === 1) return { data: buf, rate };
+  const out = new Float32Array(Math.floor(buf.length / f));
+  for (let i = 0; i < out.length; i++) {
+    let s = 0;
+    for (let j = 0; j < f; j++) s += buf[i * f + j];
+    out[i] = s / f;
+  }
+  return { data: out, rate: rate / f };
+}
+
+let outRate = TARGET_RATE;
+function onChunk(raw) {
+  const { data, rate } = decimate(raw, ctx.sampleRate);
+  outRate = rate;
+  const ms = data.length / rate * 1000;
+  let sum = 0;
+  for (let i = 0; i < data.length; i++) sum += data[i] * data[i];
+  const rms = Math.sqrt(sum / data.length);
+  $('meter').firstElementChild.style.width = Math.min(100, rms * 600) + '%';
+
+  if (ttsBusy) { resetUtt(); return; }   // don't translate our own voice
+
+  // sens 1..10 -> absolute floor 0.04..0.006 ; also stay above ambient noise
+  const base = 0.04 * Math.pow(0.81, cfg.sens - 1);
+  const thr = Math.max(base, noise * 3);
+  const loud = rms > thr;
+
+  if (!inSpeech) {
+    noise = noise * 0.95 + Math.min(rms, base * 2) * 0.05;
+    preroll.push(data); prerollMs += ms;
+    while (prerollMs - preroll[0].length / rate * 1000 > PREROLL_MS) prerollMs -= preroll.shift().length / rate * 1000;
+    if (loud) {
+      inSpeech = true; utt = preroll; uttMs = prerollMs; preroll = []; prerollMs = 0;
+      voicedMs = ms; silenceMs = 0;
+      setState('speech');
+    }
+    return;
+  }
+  utt.push(data); uttMs += ms;
+  if (loud) { voicedMs += ms; silenceMs = 0; } else silenceMs += ms;
+  if (silenceMs >= SILENCE_END_MS || uttMs >= MAX_UTT_MS) {
+    const chunks = utt, ok = voicedMs >= MIN_VOICED_MS;
+    resetUtt();
+    if (ok) enqueue(chunks, rate);
+  }
+}
+function resetUtt() {
+  if (inSpeech) setState(ttsBusy ? 'speaking' : 'listening');
+  inSpeech = false; utt = []; voicedMs = silenceMs = uttMs = 0; preroll = []; prerollMs = 0;
+}
+
+function wavBase64(chunks, rate) {
+  let n = 0; for (const c of chunks) n += c.length;
+  const bytes = new Uint8Array(44 + n * 2), v = new DataView(bytes.buffer);
+  const str = (o, s) => { for (let i = 0; i < s.length; i++) bytes[o + i] = s.charCodeAt(i); };
+  str(0, 'RIFF'); v.setUint32(4, 36 + n * 2, true); str(8, 'WAVEfmt ');
+  v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, rate, true); v.setUint32(28, rate * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+  str(36, 'data'); v.setUint32(40, n * 2, true);
+  let o = 44;
+  for (const c of chunks) for (let i = 0; i < c.length; i++, o += 2) {
+    const s = Math.max(-1, Math.min(1, c[i]));
+    v.setInt16(o, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+  }
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  return btoa(bin);
+}
+
+/* ---------- translation (Gemini: hears the audio, detects language, translates) ---------- */
+const PROMPT = `You are a live interpreter between a Hebrew-speaking employer and Thai-speaking workers.
+Listen to the audio clip.
+- If the speech is Hebrew: set lang="he", text=the exact Hebrew transcript, translation=a natural, simple, polite Thai translation.
+- If the speech is Thai: set lang="th", text=the exact Thai transcript, translation=a natural, everyday Hebrew translation.
+- If there is no clear speech (silence, noise, music, machines) or it is another language: set lang="none" with empty text and translation.
+Never invent content that was not said. Translate meaning faithfully, including numbers, times and names. Do not add explanations.`;
+const SCHEMA = {
+  type: 'OBJECT',
+  properties: {
+    lang: { type: 'STRING', enum: ['he', 'th', 'none'] },
+    text: { type: 'STRING' },
+    translation: { type: 'STRING' },
+  },
+  required: ['lang', 'text', 'translation'],
+};
+
+async function callGemini(b64) {
+  const body = () => ({
+    systemInstruction: { parts: [{ text: PROMPT }] },
+    contents: [{ role: 'user', parts: [{ inlineData: { mimeType: 'audio/wav', data: b64 } }, { text: 'Interpret this clip.' }] }],
+    generationConfig: Object.assign(
+      { temperature: 0, responseMimeType: 'application/json', responseSchema: SCHEMA },
+      cfg.noThinkCfg ? {} : { thinkingConfig: { thinkingBudget: 0 } }),
+  });
+  const url = 'https://generativelanguage.googleapis.com/v1beta/models/' + encodeURIComponent(cfg.model) + ':generateContent';
+  const post = () => fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-goog-api-key': cfg.key },
+    body: JSON.stringify(body()),
+  });
+  let r = await post();
+  if (r.status === 400 && !cfg.noThinkCfg) {
+    const t = await r.clone().text();
+    if (/think/i.test(t)) {             // this model doesn't accept that option
+      cfg.noThinkCfg = true; store.set('noThinkCfg', '1');
+      r = await post();
+    }
+  }
+  if (!r.ok) {
+    let m = ''; try { m = (await r.json()).error.message; } catch {}
+    throw Object.assign(new Error(m || ('HTTP ' + r.status)), { status: r.status });
+  }
+  const j = await r.json();
+  const txt = j.candidates?.[0]?.content?.parts?.map(p => p.text || '').join('') || '';
+  try { return JSON.parse(txt); } catch { return { lang: 'none', text: '', translation: '' }; }
+}
+
+const queue = [];
+let busy = false;
+function enqueue(chunks, rate) {
+  if (queue.length >= 4) return;   // far behind: drop rather than lag minutes
+  const el = addMsg();
+  queue.push({ b64: wavBase64(chunks, rate), el });
+  pump();
+}
+async function pump() {
+  if (busy) return;
+  busy = true;
+  while (queue.length) {
+    const { b64, el } = queue.shift();
+    translating++; setState(document.body.dataset.state);
+    try {
+      const res = await callGemini(b64);
+      if (res.lang === 'none' || !res.translation?.trim()) el.remove();
+      else fillMsg(el, res);
+    } catch (e) {
+      failMsg(el, e);
+    }
+    translating--; setState(document.body.dataset.state);
+  }
+  busy = false;
+}
+
+/* ---------- conversation feed ---------- */
+const feed = $('feed');
+function addMsg() {
+  $('empty').hidden = true;
+  const el = document.createElement('div');
+  el.className = 'msg pending';
+  const out = document.createElement('div');
+  out.className = 'out'; out.textContent = '…';
+  el.appendChild(out);
+  feed.appendChild(el);
+  while (feed.children.length > 80) feed.children[1].remove();
+  feed.scrollTop = feed.scrollHeight;
+  return el;
+}
+function fillMsg(el, res) {
+  const toLang = res.lang === 'he' ? 'th' : 'he';
+  el.className = 'msg ' + res.lang;
+  el.textContent = '';
+  const tag = document.createElement('div'); tag.className = 'tag';
+  tag.textContent = res.lang === 'he' ? 'עברית ← ไทย' : 'ไทย ← עברית';
+  const src = document.createElement('div'); src.className = 'src'; src.textContent = res.text;
+  const out = document.createElement('div'); out.className = 'out'; out.textContent = res.translation;
+  out.lang = toLang;
+  el.append(tag, src, out);
+  el.onclick = () => say(res.translation, toLang);
+  feed.scrollTop = feed.scrollHeight;
+  if (cfg.speak) say(res.translation, toLang);
+}
+function failMsg(el, e) {
+  el.className = 'msg error';
+  let m = 'שגיאה: ' + e.message;
+  if (e.status === 429) m = 'חרגת ממכסת הבקשות של Gemini — נסו שוב בעוד רגע.';
+  else if (e.status === 401 || e.status === 403 || /API key/i.test(e.message)) { m = 'מפתח ה־API לא תקין. פתחו הגדרות ⚙ והדביקו מפתח חדש.'; }
+  else if (e.status === 404) m = 'המודל "' + cfg.model + '" לא נמצא. בדקו את שם המודל בהגדרות ⚙.';
+  else if (!e.status) m = 'אין חיבור לאינטרנט.';
+  el.firstChild.textContent = m;
+  setTimeout(() => el.remove(), 15000);
+}
+
+/* ---------- speaking the translation ---------- */
+let ttsTimer = 0;
+function say(text, lang) {
+  if (!('speechSynthesis' in window)) return;
+  const u = new SpeechSynthesisUtterance(text);
+  const code = lang === 'th' ? 'th-TH' : 'he-IL';
+  u.lang = code;
+  const voice = speechSynthesis.getVoices().find(v => v.lang.replace('_', '-').toLowerCase().startsWith(lang === 'he' ? 'he' : 'th'))
+    || (lang === 'he' && speechSynthesis.getVoices().find(v => /^iw/i.test(v.lang)));
+  if (voice) u.voice = voice;
+  const done = () => {
+    clearTimeout(ttsTimer);
+    // short tail so the mic doesn't catch the end of our own voice
+    ttsTimer = setTimeout(() => { if (!speechSynthesis.speaking) { ttsBusy = false; if (running) setState('listening'); } }, 400);
+  };
+  u.onend = done; u.onerror = done;
+  ttsBusy = true; if (running) setState('speaking');
+  clearTimeout(ttsTimer);
+  ttsTimer = setTimeout(done, 3000 + text.length * 250);   // safety net if onend never fires
+  speechSynthesis.speak(u);
+}
+if ('speechSynthesis' in window) speechSynthesis.getVoices();
+
+/* ---------- keep the screen on ---------- */
+let lock = null;
+async function keepAwake() {
+  try { if (navigator.wakeLock && !lock) { lock = await navigator.wakeLock.request('screen'); lock.onrelease = () => { lock = null; }; } } catch {}
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && running) { keepAwake(); if (ctx && ctx.state !== 'running') ctx.resume().catch(() => {}); }
+});
+
+/* ---------- UI wiring ---------- */
+function openSettings(msg) {
+  $('key').value = cfg.key; $('model').value = cfg.model; $('sens').value = cfg.sens; $('speak').checked = cfg.speak;
+  $('err').textContent = msg || '';
+  $('settings').hidden = false;
+}
+$('btnSettings').onclick = () => openSettings();
+$('clear').onclick = () => { [...feed.querySelectorAll('.msg')].forEach(e => e.remove()); $('empty').hidden = false; $('settings').hidden = true; };
+$('save').onclick = () => {
+  const k = $('key').value.trim();
+  if (!k) { $('err').textContent = 'חסר מפתח API.'; return; }
+  const m = $('model').value.trim() || 'gemini-flash-latest';
+  if (m !== cfg.model) { cfg.noThinkCfg = false; store.set('noThinkCfg', '0'); }
+  cfg.key = k; cfg.model = m; cfg.sens = +$('sens').value; cfg.speak = $('speak').checked;
+  store.set('key', k); store.set('model', m); store.set('sens', cfg.sens); store.set('speak', cfg.speak ? '1' : '0');
+  $('settings').hidden = true;
+  tryStart(true);
+};
+$('startBig').onclick = () => tryStart(true);
+
+async function tryStart(fromTap) {
+  $('startErr').textContent = '';
+  try {
+    await start();
+    $('startOverlay').hidden = true;
+  } catch (e) {
+    $('startOverlay').hidden = false;
+    if (e.name === 'NotAllowedError') $('startErr').textContent = 'אין הרשאה למיקרופון. אשרו את המיקרופון בהגדרות הדפדפן לאתר הזה.';
+    else if (e.name === 'NotFoundError') $('startErr').textContent = 'לא נמצא מיקרופון במכשיר.';
+    else if (e.name !== 'NeedGesture' || fromTap) $('startErr').textContent = fromTap ? 'לא הצלחתי לפתוח את המיקרופון: ' + e.message : '';
+  }
+}
+
+if (!navigator.mediaDevices || !window.isSecureContext) {
+  $('startOverlay').hidden = false;
+  $('startBig').disabled = true;
+  $('startErr').textContent = 'הדף חייב להיפתח בכתובת https:// כדי שהדפדפן יאפשר מיקרופון.';
+} else if (!cfg.key) {
+  openSettings();
+} else {
+  tryStart(false);   // opens by itself when the browser already has permission
+}
+</script>
+</body>
+</html>
