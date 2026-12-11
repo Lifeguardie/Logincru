@@ -27,8 +27,10 @@
   body[data-state="speaking"] #dot { background: var(--th); }
   #status { flex: 1; min-width: 0; font-size: 15px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   #status small { color: var(--dim); margin-inline-start: 8px; }
-  #meter { width: 70px; height: 6px; background: var(--line); border-radius: 3px; overflow: hidden; flex: none; direction: ltr; }
+  #meter { width: 90px; height: 10px; background: var(--line); border-radius: 5px; overflow: hidden; flex: none; direction: ltr; position: relative; }
   #meter i { display: block; height: 100%; width: 0; background: var(--ok); }
+  #meter b { position: absolute; top: 0; bottom: 0; width: 2px; background: #fff; left: 0; }  /* speech threshold */
+  .msg.none .out { color: var(--dim); font-size: 16px; font-weight: 400; }
   button { font: inherit; color: inherit; cursor: pointer; border: 1px solid var(--line); background: transparent; border-radius: 10px; padding: 8px 12px; }
   button.primary { background: var(--he); color: #06202f; border-color: transparent; font-weight: 700; }
   #feed { flex: 1; overflow-y: auto; padding: 14px; display: flex; flex-direction: column; gap: 12px; }
@@ -69,7 +71,7 @@
 <header>
   <span id="dot"></span>
   <div id="status">כבוי <small>ปิดอยู่</small></div>
-  <div id="meter"><i></i></div>
+  <div id="meter"><i></i><b id="thrMark"></b></div>
   <button id="btnSettings" aria-label="הגדרות">⚙</button>
 </header>
 
@@ -215,14 +217,17 @@ function onChunk(raw) {
   let sum = 0;
   for (let i = 0; i < data.length; i++) sum += data[i] * data[i];
   const rms = Math.sqrt(sum / data.length);
-  $('meter').firstElementChild.style.width = Math.min(100, rms * 600) + '%';
+  const lvl = x => Math.min(100, Math.sqrt(x) * 220) + '%';   // sqrt scale: quiet speech is still visible
+  $('meter').firstElementChild.style.width = lvl(rms);
 
   if (ttsBusy) { resetUtt(); return; }   // don't translate our own voice
 
-  // sens 1..10 -> absolute floor 0.04..0.006 ; also stay above ambient noise
-  const base = 0.04 * Math.pow(0.81, cfg.sens - 1);
-  const thr = Math.max(base, noise * 3);
+  // sens 1..10 -> absolute floor 0.03..0.002 ; also stay above ambient noise
+  const base = 0.03 * Math.pow(0.75, cfg.sens - 1);
+  const thr = Math.max(base, noise * 2);
   const loud = rms > thr;
+  $('thrMark').style.left = lvl(thr);
+  $('meter').firstElementChild.style.background = loud ? 'var(--bad)' : 'var(--ok)';
 
   if (!inSpeech) {
     noise = noise * 0.95 + Math.min(rms, base * 2) * 0.05;
@@ -330,7 +335,12 @@ async function pump() {
     translating++; setState(document.body.dataset.state);
     try {
       const res = await callGemini(b64);
-      if (res.lang === 'none' || !res.translation?.trim()) el.remove();
+      if (res.lang === 'none' || !res.translation?.trim()) {
+        // show briefly, so it's clear the mic did hear something
+        el.className = 'msg none';
+        el.firstChild.textContent = 'נשמע קול, אבל לא זוהה דיבור ברור · ได้ยินเสียง แต่ฟังไม่ชัด';
+        setTimeout(() => el.remove(), 4000);
+      }
       else fillMsg(el, res);
     } catch (e) {
       failMsg(el, e);
