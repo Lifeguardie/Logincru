@@ -51,10 +51,11 @@
   .card h1 { margin: 0 0 6px; font-size: 24px; }
   .card p { color: var(--dim); line-height: 1.6; margin: 6px 0 14px; }
   label { display: block; margin: 14px 0 6px; font-size: 14px; color: var(--dim); }
-  input[type=text], input[type=password] {
+  input[type=text], input[type=password], select {
     width: 100%; padding: 12px; border-radius: 10px; border: 1px solid var(--line);
     background: var(--bg); color: var(--text); font: inherit; direction: ltr; text-align: left;
   }
+  select { direction: rtl; text-align: right; }
   input[type=range] { width: 100%; }
   .row { display: flex; align-items: center; gap: 10px; margin-top: 14px; }
   .row input[type=checkbox] { width: 22px; height: 22px; }
@@ -98,7 +99,10 @@
     <label for="key">מפתח Gemini API</label>
     <input id="key" type="password" autocomplete="off" placeholder="AIza...">
     <label for="model">מודל</label>
-    <input id="model" type="text" autocomplete="off">
+    <select id="model">
+      <option value="gemini-flash-lite-latest">מהיר (מומלץ)</option>
+      <option value="gemini-flash-latest">מדויק יותר, איטי יותר</option>
+    </select>
     <label for="sens">רגישות מיקרופון (ימינה = קולט גם דיבור שקט, שמאלה = מתעלם מרעש)</label>
     <input id="sens" type="range" min="1" max="10" step="1" style="direction:ltr">
     <div class="row"><input id="speak" type="checkbox"><label for="speak">להקריא את התרגום בקול</label></div>
@@ -119,10 +123,10 @@ const store = {
 };
 const cfg = {
   key: store.get('key', ''),
-  model: store.get('model', 'gemini-flash-latest'),
+  model: store.get('model2', 'gemini-flash-lite-latest'),
   sens: +store.get('sens', 6),
   speak: store.get('speak', '1') === '1',
-  noThinkCfg: store.get('noThinkCfg', '0') === '1',
+  think: +store.get('think', 0),   // which "don't think, just answer" option this model accepts
 };
 
 const STATUS = {
@@ -143,7 +147,7 @@ function setState(s) {
 
 /* ---------- audio capture + voice activity detection ---------- */
 const TARGET_RATE = 16000;
-const SILENCE_END_MS = 750;   // pause that ends an utterance
+const SILENCE_END_MS = 600;   // pause that ends an utterance
 const MIN_VOICED_MS = 250;    // shorter than this = a click/bang, ignored
 const MAX_UTT_MS = 15000;     // force a cut on very long speech
 const PREROLL_MS = 400;
@@ -288,13 +292,14 @@ const SCHEMA = {
   required: ['lang', 'text', 'translation'],
 };
 
+const THINK = [{ thinkingLevel: 'minimal' }, { thinkingBudget: 0 }, { thinkingLevel: 'low' }, null];
 async function callGemini(b64) {
   const body = () => ({
     systemInstruction: { parts: [{ text: PROMPT }] },
     contents: [{ role: 'user', parts: [{ inlineData: { mimeType: 'audio/wav', data: b64 } }, { text: 'Interpret this clip.' }] }],
     generationConfig: Object.assign(
       { temperature: 0, responseMimeType: 'application/json', responseSchema: SCHEMA },
-      cfg.noThinkCfg ? {} : { thinkingConfig: { thinkingBudget: 0 } }),
+      THINK[cfg.think] ? { thinkingConfig: THINK[cfg.think] } : {}),
   });
   const url = 'https://generativelanguage.googleapis.com/v1beta/models/' + encodeURIComponent(cfg.model) + ':generateContent';
   const post = () => fetch(url, {
@@ -303,12 +308,10 @@ async function callGemini(b64) {
     body: JSON.stringify(body()),
   });
   let r = await post();
-  if (r.status === 400 && !cfg.noThinkCfg) {
-    const t = await r.clone().text();
-    if (/think/i.test(t)) {             // this model doesn't accept that option
-      cfg.noThinkCfg = true; store.set('noThinkCfg', '1');
-      r = await post();
-    }
+  // model "thinking" adds seconds; each model family switches it off differently, so find the one it accepts
+  while (r.status === 400 && cfg.think < THINK.length - 1 && !/API key/i.test(await r.clone().text())) {
+    cfg.think++; store.set('think', cfg.think);
+    r = await post();
   }
   if (!r.ok) {
     let m = ''; try { m = (await r.json()).error.message; } catch {}
@@ -319,35 +322,23 @@ async function callGemini(b64) {
   try { return JSON.parse(txt); } catch { return { lang: 'none', text: '', translation: '' }; }
 }
 
-const queue = [];
-let busy = false;
-function enqueue(chunks, rate) {
-  if (queue.length >= 4) return;   // far behind: drop rather than lag minutes
-  const el = addMsg();
-  queue.push({ b64: wavBase64(chunks, rate), el });
-  pump();
-}
-async function pump() {
-  if (busy) return;
-  busy = true;
-  while (queue.length) {
-    const { b64, el } = queue.shift();
-    translating++; setState(document.body.dataset.state);
-    try {
-      const res = await callGemini(b64);
-      if (res.lang === 'none' || !res.translation?.trim()) {
-        // show briefly, so it's clear the mic did hear something
-        el.className = 'msg none';
-        el.firstChild.textContent = 'נשמע קול, אבל לא זוהה דיבור ברור · ได้ยินเสียง แต่ฟังไม่ชัด';
-        setTimeout(() => el.remove(), 4000);
-      }
-      else fillMsg(el, res);
-    } catch (e) {
-      failMsg(el, e);
-    }
-    translating--; setState(document.body.dataset.state);
+let inflight = 0;
+async function enqueue(chunks, rate) {
+  if (inflight >= 3) return;   // far behind: drop rather than lag minutes
+  const el = addMsg(), b64 = wavBase64(chunks, rate), t0 = performance.now();
+  inflight++; translating++; setState(document.body.dataset.state);
+  try {
+    const res = await callGemini(b64);
+    if (res.lang === 'none' || !res.translation?.trim()) {
+      // show briefly, so it's clear the mic did hear something
+      el.className = 'msg none';
+      el.firstChild.textContent = 'נשמע קול, אבל לא זוהה דיבור ברור · ได้ยินเสียง แต่ฟังไม่ชัด';
+      setTimeout(() => el.remove(), 4000);
+    } else fillMsg(el, res, (performance.now() - t0) / 1000);
+  } catch (e) {
+    failMsg(el, e);
   }
-  busy = false;
+  inflight--; translating--; setState(document.body.dataset.state);
 }
 
 /* ---------- conversation feed ---------- */
@@ -364,12 +355,12 @@ function addMsg() {
   feed.scrollTop = feed.scrollHeight;
   return el;
 }
-function fillMsg(el, res) {
+function fillMsg(el, res, secs) {
   const toLang = res.lang === 'he' ? 'th' : 'he';
   el.className = 'msg ' + res.lang;
   el.textContent = '';
   const tag = document.createElement('div'); tag.className = 'tag';
-  tag.textContent = res.lang === 'he' ? 'עברית ← ไทย' : 'ไทย ← עברית';
+  tag.textContent = (res.lang === 'he' ? 'עברית ← ไทย' : 'ไทย ← עברית') + ' · ' + secs.toFixed(1) + 's';
   const src = document.createElement('div'); src.className = 'src'; src.textContent = res.text;
   const out = document.createElement('div'); out.className = 'out'; out.textContent = res.translation;
   out.lang = toLang;
@@ -432,10 +423,10 @@ $('clear').onclick = () => { [...feed.querySelectorAll('.msg')].forEach(e => e.r
 $('save').onclick = () => {
   const k = $('key').value.trim();
   if (!k) { $('err').textContent = 'חסר מפתח API.'; return; }
-  const m = $('model').value.trim() || 'gemini-flash-latest';
-  if (m !== cfg.model) { cfg.noThinkCfg = false; store.set('noThinkCfg', '0'); }
+  const m = $('model').value;
+  if (m !== cfg.model) { cfg.think = 0; store.set('think', 0); }
   cfg.key = k; cfg.model = m; cfg.sens = +$('sens').value; cfg.speak = $('speak').checked;
-  store.set('key', k); store.set('model', m); store.set('sens', cfg.sens); store.set('speak', cfg.speak ? '1' : '0');
+  store.set('key', k); store.set('model2', m); store.set('sens', cfg.sens); store.set('speak', cfg.speak ? '1' : '0');
   $('settings').hidden = true;
   tryStart(true);
 };
